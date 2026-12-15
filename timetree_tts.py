@@ -3,6 +3,8 @@
 予定を読み上げ用の文章にし、Gemini API の TTS モデルで音声にする。
 TimeTree の認証情報は timetree コマンドと同じく TIMETREE_USERNAME / TIMETREE_PASSWORD、
 Gemini API のキーは GEMINI_API_KEY (または GOOGLE_API_KEY) から読む。
+GOOGLE_GENAI_USE_VERTEXAI=true なら Vertex AI を使う (GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_LOCATION と ADC で認証)。
+API キーと GOOGLE_CLOUD_PROJECT の両方があれば、Gemini API が 402 / 429 を返したときだけ Vertex AI でやり直す。
 予定のラベル名 (誰の予定か)・タイトル・場所は、読み方の辞書 (yomi.toml) で読み仮名に置き換えてから読み上げる。
 
     uv run timetree-tts -o today.wav
@@ -37,6 +39,9 @@ MIME_TYPES = {
     ".mp3": "audio/mp3",
 }
 WEEKDAYS = "月火水木金土日"
+# Gemini API がこのステータスを返したら、GOOGLE_CLOUD_PROJECT があれば Vertex AI でやり直す
+# (402: 前払いクレジット切れ、429: 無料枠などの回数制限超過)
+FALLBACK_STATUS_CODES = {402, 429}
 
 
 def default_yomi_file() -> Path:
@@ -111,6 +116,24 @@ def synthesize(text: str, model: str, voice: str, style: str, mime_type: str) ->
     from google import genai
 
     client = genai.Client()
+    if client.vertexai:
+        return _synthesize_vertex(client, text, model, voice, style, mime_type)
+    try:
+        return _synthesize_gemini(client, text, model, voice, style, mime_type)
+    except Exception as e:  # google-genai の例外は種類が多いので status_code で判定する
+        status = getattr(e, "status_code", None)
+        project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+        if status not in FALLBACK_STATUS_CODES or not project:
+            raise
+        print(f"warning: Gemini API failed ({status}), falling back to Vertex AI: {e}", file=sys.stderr)
+    # GOOGLE_CLOUD_PROJECT などを明示すると、環境変数の API キーは使わず ADC で認証する
+    vertex = genai.Client(
+        vertexai=True, project=project, location=os.environ.get("GOOGLE_CLOUD_LOCATION") or "global",
+    )
+    return _synthesize_vertex(vertex, text, model, voice, style, mime_type)
+
+
+def _synthesize_gemini(client, text: str, model: str, voice: str, style: str, mime_type: str) -> bytes:
     content: dict = {"type": "text", "text": text}
     if style:
         content["annotations"] = [{"type": "speech_metadata", "style": style}]
@@ -124,6 +147,36 @@ def synthesize(text: str, model: str, voice: str, style: str, mime_type: str) ->
     if audio is None or not audio.data:
         raise RuntimeError(f"no audio in response (status: {interaction.status})")
     return base64.b64decode(audio.data)
+
+
+def _synthesize_vertex(client, text: str, model: str, voice: str, style: str, mime_type: str) -> bytes:
+    """Vertex AI では TTS モデルが Interactions API に対応していないため generate_content を使う。
+
+    出力は WAV のみ。話し方は DIRECTOR'S NOTES / TRANSCRIPT の見出しで本文と分けて渡す
+    (地の文で指示すると、指示まで読み上げてしまう)。
+    """
+    from google.genai import types
+
+    if mime_type != "audio/wav":
+        raise ValueError("Vertex AI supports only .wav output")
+    if style:
+        text = f"### DIRECTOR'S NOTES\nStyle: {style}\n\n#### TRANSCRIPT\n{text}"
+    response = client.models.generate_content(
+        model=model,
+        contents=text,
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)),
+            ),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        ),
+    )
+    for candidate in response.candidates or []:
+        for part in (candidate.content.parts if candidate.content else None) or []:
+            if part.inline_data and part.inline_data.data:
+                return part.inline_data.data
+    raise RuntimeError("no audio in response")
 
 
 def main() -> int:

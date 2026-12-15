@@ -10,7 +10,7 @@ TimeTree Web 版が内部で利用している API を使っています。公�
   - Python 本体と依存パッケージ (`requests`, `python-dateutil`, `google-genai`) は `uv run` が自動でインストールします。使う Python のバージョンは `.python-version`、依存パッケージのバージョンは `uv.lock` で固定しています
 - メールアドレスとパスワードでログインできる TimeTree アカウント
   - Apple / Google / Facebook アカウントでのログインには対応していません
-- 読み上げ音声を作る場合は [Gemini API](https://ai.google.dev/gemini-api/docs/speech-generation) の API キー
+- 読み上げ音声を作る場合は [Gemini API](https://ai.google.dev/gemini-api/docs/speech-generation) の API キー、または [Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/speech/gemini-tts) を有効にした Google Cloud プロジェクト
 
 ## セットアップ
 
@@ -133,13 +133,131 @@ uv run timetree-tts --text-only
 
 API キーは無料枠で使い始められますが、無料枠にはリクエスト数の制限があり、送信した内容が Google のサービス改善に使われることがあります。制限を超えて使う場合や、データを改善に使わせたくない場合は、AI Studio でプロジェクトに課金 (Billing) を設定してください。料金と制限は [料金ページ](https://ai.google.dev/gemini-api/docs/pricing) と [レート制限のページ](https://ai.google.dev/gemini-api/docs/rate-limits) で確認できます。
 
+### Vertex AI で使う
+
+Gemini API キーの代わりに、Google Cloud の Vertex AI 経由でも音声を作れます。Gemini API の前払いクレジットを使い切ったときや、Google Cloud の請求先アカウントにまとめて後払いで請求したいときに使います。
+
+1. Google Cloud プロジェクトで Vertex AI API を有効にし、Application Default Credentials (ADC) でログインします
+
+   ```sh
+   gcloud services enable aiplatform.googleapis.com --project your-project-id
+   gcloud auth application-default login
+   ```
+
+2. 環境変数で Vertex AI を使うよう指定して実行します。`GEMINI_API_KEY` / `GOOGLE_API_KEY` が設定されていると Gemini API 側に接続するため、外しておきます
+
+   ```sh
+   unset GEMINI_API_KEY GOOGLE_API_KEY
+   export GOOGLE_GENAI_USE_VERTEXAI=true
+   export GOOGLE_CLOUD_PROJECT=your-project-id
+   export GOOGLE_CLOUD_LOCATION=global
+
+   uv run timetree-tts
+   ```
+
+#### Gemini API が使えないときだけ Vertex AI を使う
+
+`GEMINI_API_KEY` (または `GOOGLE_API_KEY`) と `GOOGLE_CLOUD_PROJECT` の両方を設定し、`GOOGLE_GENAI_USE_VERTEXAI` は設定せずに実行します。まず Gemini API で音声を作り、次のエラーが返ったときだけ Vertex AI で作り直します。無料枠で足りる日は Gemini API の無料枠を使い、使い切った日だけ Vertex AI の料金がかかります。
+
+- 402: 前払いクレジットを使い切った
+- 429: 無料枠などのリクエスト数の制限を超えた
+
+```sh
+export GEMINI_API_KEY=your-api-key
+export GOOGLE_CLOUD_PROJECT=your-project-id
+export GOOGLE_CLOUD_LOCATION=global   # 省略すると global
+
+uv run timetree-tts
+```
+
+Vertex AI に切り替えると、`warning: Gemini API failed (402), falling back to Vertex AI` のように標準エラーに表示します。Vertex AI の認証には API キーではなく ADC を使うので、上の手順で ADC を設定しておいてください。`GOOGLE_CLOUD_PROJECT` を設定していなければ切り替えず、エラーで終了します。
+
+Vertex AI で使うときは、次の点が Gemini API と異なります。
+
+- 出力は WAV (`.wav`) だけです。`.mp3` を指定するとエラーになります。Vertex AI に切り替える場合も同じなので、切り替えを使うときは `.wav` で出力してください
+- TTS モデルが Vertex AI の Interactions API に対応していないため、`generate_content` API で音声を作ります。`--style` の話し方の指示は、本文と見出しで分けて TTS モデルに渡します
+- 料金はプロジェクトの請求先アカウントに請求されます。[Vertex AI の料金ページ](https://cloud.google.com/vertex-ai/generative-ai/pricing) で確認し、必要なら予算アラートを設定してください
+
+#### 料金の目安
+
+Gemini API の有料ティアの単価は次のとおりです (2026 年 12 月時点、[Gemini API の料金ページ](https://ai.google.dev/gemini-api/docs/pricing) より、100 万トークンあたり)。2026 年 12 月 31 日までの単価で、2027 年 1 月 1 日からは 2 倍になります。
+
+| モデル | 入力 (テキスト) | 出力 (音声) | 2027 年 1 月 1 日から |
+| --- | --- | --- | --- |
+| `gemini-3.8-flash-tts` (`flash`) | $0.50 | $9.00 | 入力 $1.00 / 出力 $18.00 |
+| `gemini-3.8-flash-lite-tts` (`flash-lite`) | $0.50 | $6.00 | 入力 $1.00 / 出力 $12.00 |
+
+- 音声は 1 秒あたり 25 トークンとして数えます。10 秒の音声で、`flash` は約 $0.00225、`flash-lite` は約 $0.0015 です
+- Vertex AI の単価は、公式の [Vertex AI の料金ページ](https://cloud.google.com/vertex-ai/generative-ai/pricing) で確認できませんでした (Cloud Billing の SKU 一覧にも、これらの TTS モデルの SKU はまだありません)。料金比較サイトでは Gemini API と同じ単価とされています。実際の請求額は Google Cloud コンソールの「お支払い」で確認してください
+
+予定 2 件 (約 18 秒の音声) を Vertex AI で作ったときは、入力が 92 トークン、出力が 439〜471 トークンでした。1 回あたりの料金は次のとおりです。
+
+| モデル | 1 回あたり | 毎日 1 回、30 日 | 2027 年 1 月 1 日から (30 日) |
+| --- | --- | --- | --- |
+| `flash` | 約 $0.0043 | 約 $0.13 | 約 $0.26 |
+| `flash-lite` | 約 $0.0027 | 約 $0.08 | 約 $0.16 |
+
+予定が多いほど音声が長くなり、料金も増えます。
+
+#### 最小権限のサービスアカウントで使う
+
+自分の Google アカウントの ADC で実行すると、そのアカウントの強い権限で API を呼ぶことになります。定期実行するサーバーなどでは、音声の生成だけができるサービスアカウントを作って使うと安全です。
+
+事前定義ロールの Vertex AI ユーザー (`roles/aiplatform.user`) には、モデルの呼び出し以外の権限も数百含まれています。`timetree-tts` に必要なのはモデルの呼び出し (`generateContent`) に使う `aiplatform.endpoints.predict` だけなので、この権限だけを持つカスタムロールを作って付与します。
+
+```sh
+PROJECT_ID=your-project-id
+SA_NAME=timetree-tts
+SA_EMAIL=${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com
+
+# 1. モデルの呼び出しだけを許可するカスタムロール
+gcloud iam roles create vertexAiPredictOnly --project "$PROJECT_ID" \
+  --title "Vertex AI Predict Only" \
+  --description "Call Vertex AI models (generateContent) only" \
+  --permissions aiplatform.endpoints.predict \
+  --stage GA
+
+# 2. サービスアカウント
+gcloud iam service-accounts create "$SA_NAME" --project "$PROJECT_ID" \
+  --display-name "timetree-tts"
+
+# 3. サービスアカウントにカスタムロールを付与
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member "serviceAccount:${SA_EMAIL}" \
+  --role "projects/${PROJECT_ID}/roles/vertexAiPredictOnly" \
+  --condition None
+```
+
+サービスアカウントの認証情報は、実行する環境に合わせて次のどちらかで渡します。
+
+- **自分のアカウントからサービスアカウントの権限を借りる (推奨)**: 鍵ファイルを作らずに済みます。IAM Service Account Credentials API を有効にし、自分のアカウントにサービスアカウント トークン作成者 (`roles/iam.serviceAccountTokenCreator`) のロールを、そのサービスアカウントに対して付与してから ADC を作り直します。付与した権限が反映されるまで 1〜2 分かかり、その間は `iam.serviceAccounts.getAccessToken` の権限エラーになります
+
+  ```sh
+  gcloud services enable iamcredentials.googleapis.com --project "$PROJECT_ID"
+  gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" --project "$PROJECT_ID" \
+    --member "user:you@example.com" \
+    --role roles/iam.serviceAccountTokenCreator
+  gcloud auth application-default login --impersonate-service-account "$SA_EMAIL"
+  ```
+
+- **鍵ファイルを使う**: gcloud にログインしていないマシン (自宅のサーバーなど) で実行する場合です。作成した JSON 鍵のパスを `GOOGLE_APPLICATION_CREDENTIALS` に設定します。鍵ファイルはパスワードと同じように扱い、リポジトリにコミットしないでください。組織のポリシーで鍵の作成が禁止されている場合は作れません
+
+  ```sh
+  gcloud iam service-accounts keys create ~/.config/timetree/sa-key.json \
+    --iam-account "$SA_EMAIL"
+  chmod 600 ~/.config/timetree/sa-key.json
+  export GOOGLE_APPLICATION_CREDENTIALS=~/.config/timetree/sa-key.json
+  ```
+
+どちらの場合も、`GOOGLE_GENAI_USE_VERTEXAI` などの環境変数は上と同じように設定します。Cloud Run や Compute Engine で実行する場合は、鍵ファイルを使わず、このサービスアカウントを実行環境に割り当ててください。
+
 ### オプション
 
 `date`, `-c`, `--tz`, `--exclude-keep`, `--session-file` は `timetree` と同じです。
 
 | オプション | 説明 |
 | --- | --- |
-| `-o`, `--output` | 出力ファイル (既定: `schedule.wav`)。拡張子で形式を決めます (`.wav`: 24kHz モノラル 16bit PCM の WAV、`.mp3`: MP3) |
+| `-o`, `--output` | 出力ファイル (既定: `schedule.wav`)。拡張子で形式を決めます (`.wav`: 24kHz モノラル 16bit PCM の WAV、`.mp3`: MP3)。Vertex AI では `.wav` のみ |
 | `-m`, `--model` | TTS モデル。`flash` (`gemini-3.8-flash-tts`、既定)、`flash-lite` (`gemini-3.8-flash-lite-tts`)、またはモデル ID をそのまま指定 |
 | `--voice` | 声の名前 (既定: `Kore`)。`Puck`, `Charon`, `Aoede` など。一覧は [ドキュメント](https://ai.google.dev/gemini-api/docs/speech-generation) を参照 |
 | `--style` | 話し方の指示 (既定: 朝のお知らせのように明るく落ち着いたトーン)。空文字を渡すと指定しません |
