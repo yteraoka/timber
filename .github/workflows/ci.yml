@@ -21,11 +21,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v10.4.2
-      - name: Debug
-        run: |
-          env | grep -i -E '^(UV|PYTHON|VIRTUAL)' || true
-          cat .python-version
-          uv python find -v 2>&1 | tail -20
       - name: Install dependencies
         run: uv sync --locked
       - name: Run tests
