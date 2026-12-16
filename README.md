@@ -293,6 +293,23 @@ TTS モデルが予定のラベル名・タイトル・場所の読み方を間�
 
 `HTTP 429` が出た場合は、しばらく時間を置いてから再実行してください。
 
+## 開発
+
+テストは pytest で、TimeTree や Gemini API には接続せずに実行します。
+
+```sh
+uv run pytest
+```
+
+Pull Request では GitHub Actions (`.github/workflows/ci.yml`) でテストと、ワークフローのロックファイル (`.github/workflows/actions.lock`) の検証を実行します。ワークフローを追加したり `uses:` を変更したりしたときは、[gh-actions-lock](https://github.com/github/gh-actions-lock) でロックファイルを更新してコミットしてください。
+
+```sh
+gh extension install github/gh-actions-lock
+gh actions-lock
+```
+
+依存パッケージと GitHub Actions は Renovate で更新します。major 以外の更新は、CI が全て成功すると GitHub の auto-merge で自動的にマージされます。
+
 ## 注意事項
 
 - キープを `category` が 2 の予定として扱っていますが、TimeTree の仕様として確認したものではありません
